@@ -252,17 +252,11 @@ def CPA_CalcFormatString(locked, standard, fractional, format, threeg_b):
     if standard == InputStandard.SD_SDI:
         if fractional:
             return "Unknown"
-        return {
-            0: "SD 720x480i59.94",
-            1: "SD 720x576i50",
-            }.get(format, "Unknown")
+        return "SD 720x480i59.94" if format == 0 else "SD 720x576i50"
     elif standard == InputStandard.ED_SDI:
         if fractional:
             return "Unknown"
-        return {
-            0: "ED 720x480p59.95",
-            1: "ED 720x576p50",
-        }.get(format, "Unknown")
+        return "ED 720x480p59.94" if format == 0 else "ED 720x576p50"
     elif standard == InputStandard.HD_SDI and not fractional:
         return {
             0x36: "HD 1280x720p24",
@@ -306,6 +300,10 @@ class CPA_Registers(Registers):
     """Register layout of CPA devices (MD-HX, MD-CROSS, MD-LX)."""
 
     _pack_ = 1
+    # Python 3.14+ picks this layout implicitly when _pack_ is set, and Windows
+    # always has. Every run of bit fields must therefore use one storage type,
+    # or later registers move by a byte.
+    _layout_ = 'ms'
     _fields_ = [
         # 0x00
         ("magic", c_char * 2),
@@ -334,7 +332,7 @@ class CPA_Registers(Registers):
         ("DUC_S2H_Aspect", c_ubyte), # & 0x1f
         ("DUC_H2S_Aspect", c_ubyte), # & 0x1f
         ("DUC_H2H_Aspect", c_ubyte), # & 0x1f
-        ("unknownDUC_TH1", c_ubyte, 5),
+        ("unknownDUC_TH1", c_ushort, 5),
         ("DUC_TH1", c_ushort, 11), # & 0x3FF
         ("unknown29", c_ubyte),
         ("unknownDUC_HF", c_ubyte, 5),
@@ -473,6 +471,7 @@ class VFA_Registers(Registers):
     """Register layout of VFA devices (DMON-QUAD, etc.)."""
 
     _pack_ = 1
+    _layout_ = 'ms'
     _fields_ = [
         # 0x00
         ("magic", c_char * 2),
@@ -1093,7 +1092,7 @@ def KPA_CalcFormatString(locked, standard, fractional, threeg_b, format):
                 0x123: ("2728x1536p59.99", 0x47),
                 0x124: ("2728x1536p49.97", 0x47),
                 0x125: ("3840x2160p29.98", 0x9),
-            }.get(format)
+            }.get(format, ("Unknown", 0))
         elif standard == KPAInputStandard.HD_SDI and not fractional:
             out, aspect = {
                 0x4: ("HD 1920x1080i60", 0x7),
@@ -1141,7 +1140,7 @@ def KPA_CalcFormatString(locked, standard, fractional, threeg_b, format):
         elif standard == KPAInputStandard.THREEG_SDI and fractional:
             out, aspect = {
                 0x21: (threeg + "1920x1080p59.94", 0x7),
-                0x29: (threeg + "2080x1080p59.94", 0x8),
+                0x29: (threeg + "2048x1080p59.94", 0x8),
             }.get(format, ("Unknown", 0))
         elif standard == KPAInputStandard.SIXG_SDI and not fractional:
             out, aspect = {
@@ -1177,7 +1176,8 @@ def KPA_CalcFormatString(locked, standard, fractional, threeg_b, format):
 class KPA_Registers(Registers):
     """Register layout of KPA devices (12G-CROSS, etc.)."""
 
-    __pack__ = 1
+    _pack_ = 1
+    _layout_ = 'ms'
     _fields_ = [
         # 0x00
         ("magic", c_char * 2),
@@ -1231,7 +1231,7 @@ class KPA_Registers(Registers):
         ("Aspect_Image_Output", c_ubyte, 3),
         ("Aspect_Image_Input", c_ubyte, 5),
         ("unknown26", c_ubyte),
-        ("unknown27", c_ubyte, 5),
+        ("unknown27", c_ushort, 5),
         ("DUC_MOT_DET_LEVEL", c_ushort, 11), # & 0x3FF
         ("unknown29", c_ubyte),
         ("unknownDUC_HF", c_ubyte, 5),
