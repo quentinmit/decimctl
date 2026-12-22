@@ -18,6 +18,7 @@ limitations under the License.
 
 import os
 import datetime
+import time
 from struct import pack
 from itertools import chain
 from functools import reduce
@@ -30,10 +31,11 @@ from . import protocol
 
 VID = 0x215f
 PID = 0x6000
+PIDS = [PID, 0x6001]
 
 # TODO: Push a patch upstream to allow pylibftdi to accept the VID/PID at runtime.
 pylibftdi.driver.USB_VID_LIST = [VID]
-pylibftdi.driver.USB_PID_LIST = [PID]
+pylibftdi.driver.USB_PID_LIST = PIDS
 pylibftdi.device.USB_VID_LIST = pylibftdi.driver.USB_VID_LIST
 pylibftdi.device.USB_PID_LIST = pylibftdi.driver.USB_PID_LIST
 pylibftdi.device.ERR_HELP_NOT_FOUND_FAIL = """
@@ -106,17 +108,22 @@ _SERIAL_PREFIX_TO_TYPE = {
     b'LLB': DeviceType.CPA_HX_V1,
     b'CLC': DeviceType.CPA_HX_V1,
     b'LLC': DeviceType.CPA_HX_V1,
+    b'CLD': DeviceType.CPA_HX_V2,
+    b'CLE': DeviceType.CPA_HX_V2,
+    b'CLF': DeviceType.CPA_HX_V2,
     b'CPA': DeviceType.CPA_CROSS_V1,
     b'LPA': DeviceType.CPA_CROSS_V1,
     b'CPB': DeviceType.CPA_CROSS_V2,
     b'LPB': DeviceType.CPA_CROSS_V2,
     b'CPC': DeviceType.CPA_CROSS_V2,
     b'LPC': DeviceType.CPA_CROSS_V2,
-    # Nothing for CPA_CROSS_V3 yet?
+    b'CPE': DeviceType.CPA_CROSS_V3,
     b'CXA': DeviceType.CPA_LX,
     b'LXA': DeviceType.CPA_LX,
     b'CXB': DeviceType.CPA_LX,
     b'LXB': DeviceType.CPA_LX,
+    b'LXC': DeviceType.CPA_LX,
+    b'LXD': DeviceType.CPA_LX,
     b'MQS': DeviceType.MQS,
     b'MQA': DeviceType.MQA,
     b'MQB': DeviceType.MQA,
@@ -135,7 +142,33 @@ _SERIAL_PREFIX_TO_TYPE = {
     b'OAA': DeviceType.VFA_OAA,
     b'OBA': DeviceType.VFA_OBA,
     b'KPA': DeviceType.KPA,
+    b'KPB': DeviceType.KPA,
 }
+
+# Serial prefixes that use the four bit bus (see protocol.py).
+_NIBBLE_BUS_PREFIXES = (b'KPB', b'CLF')
+
+# The one firmware version the register layout of each model was taken from.
+# Decimator's control panel 3.0.6 shows other versions read only.
+_EXPECTED_FIRMWARE = {
+    (1, 0): (b'MQD', b'OBA'),
+    (1, 1): (b'LXA', b'LXB', b'LXC', b'LXD'),
+    (1, 2): (b'OAA',),
+    (1, 4): (b'MPA', b'MPB'),
+    (1, 5): (b'KPA', b'KPB', b'VFA', b'VFB', b'VLA', b'VLB'),
+    (1, 6): (b'VPA', b'VPB'),
+    (1, 7): (b'CLA', b'CLB', b'CLC', b'CPA', b'CPB', b'CPC'),
+    (1, 8): (b'CPE',),
+    (2, 0): (b'CLD', b'CLE', b'CLF', b'MQC'),
+    (2, 3): (b'MDA', b'MDB'),
+}
+
+def expected_firmware(serial):
+    """Return (major, minor) for a serial number, or None if not known."""
+    for version, prefixes in _EXPECTED_FIRMWARE.items():
+        if serial[:3] in prefixes:
+            return version
+    return None
 
 class Device(pylibftdi.device.Device):
     def __init__(self, log_raw_data=False, serial=None):
@@ -153,7 +186,11 @@ class Device(pylibftdi.device.Device):
         serial = None
         if self._requested_serial:
             serial = c_char_p(self._requested_serial.encode('ascii'))
-        return self.fdll.ftdi_usb_open_desc_index(byref(self.ctx), VID, PID, None, serial, 0)
+        for pid in PIDS:
+            result = self.fdll.ftdi_usb_open_desc_index(byref(self.ctx), VID, pid, None, serial, 0)
+            if result == 0:
+                break
+        return result
 
     def _get_info(self):
         self.fdll.ftdi_usb_get_strings2.argtypes = self.fdll.ftdi_usb_get_strings.argtypes
@@ -194,6 +231,11 @@ class Device(pylibftdi.device.Device):
         self.ftdi_fn.ftdi_set_bitmode(0, 0)
         # FT_SetBitMode(0, 4)
         self.ftdi_fn.ftdi_set_bitmode(0, 4)
+        if self._nibble_bus:
+            # Set the idle state while all pins are still inputs. The pin
+            # directions are changed around each transaction.
+            self.clock_raw_bytes(b'\x04')
+            return
         # FT_Write("H")
         # + Block until FT_GetStatus returns 1
         self.clock_raw_bytes(b'\x48')
@@ -236,7 +278,45 @@ class Device(pylibftdi.device.Device):
             self.log_file.write(bytes(bytearray(chain.from_iterable(zip(data_in, out)))))
         return out
 
+    @property
+    def _nibble_bus(self):
+        return self.serial[:3] in _NIBBLE_BUS_PREFIXES
+
+    def _clock_exact(self, data_in, timeout=5):
+        """Like clock_raw_bytes, but wait for every echo byte."""
+        out = bytearray()
+        for i in range(0, len(data_in), self.CHUNK_SIZE):
+            to_send = data_in[i:i+self.CHUNK_SIZE]
+            self.write(to_send)
+            end = i + len(to_send)
+            deadline = time.monotonic() + timeout
+            while len(out) < end:
+                out += self.read(end - len(out))
+                if len(out) < end and time.monotonic() > deadline:
+                    raise IOError('timed out reading from the device')
+        if self.log_file:
+            self.log_file.write(bytes(bytearray(chain.from_iterable(zip(data_in, out)))))
+        return bytes(out)
+
+    def _nibble_write(self, register, value):
+        self.ftdi_fn.ftdi_set_bitmode(0x5F, 4)
+        self._clock_exact(protocol.nibble_write_command(register, value))
+        self.ftdi_fn.ftdi_set_bitmode(0x06, 4)
+
+    def _nibble_read(self, start, length):
+        self.ftdi_fn.ftdi_set_bitmode(0x5F, 4)
+        self._clock_exact(protocol.nibble_read_command(start))
+        self.flush()
+        time.sleep(0.05)
+        # Data pins become inputs; only the strobe and frame stay outputs.
+        self.ftdi_fn.ftdi_set_bitmode(0x06, 4)
+        raw = self._clock_exact(protocol.nibble_read_clocks(length))
+        return protocol.nibble_response_to_bytes(raw, length)
+
     def fpga_write_bytes(self, register, value):
+        if self._nibble_bus:
+            return self._nibble_write(register, value)
+
         # @TUSB@FPGA_WRITE_BYTES$q ui puc ui ui
         # CPA_SO_Source calls @TUSB@FPGA_WRITE_BYTES(0, &value, 0x31, 0x1) where value is 0->3
 
@@ -255,6 +335,9 @@ class Device(pylibftdi.device.Device):
     def fpga_read_bytes(self, start, length):
         # @TUSB@FPGA_READ_BYTES$q ui puc ui ui o
         # UpdateControls calls @TUSB@FPGA_READ_BYTES(device, &rx_reg, 0, 0x200, True)
+        if self._nibble_bus:
+            return self._nibble_read(start, length)
+
         buf = bytearray(protocol.READ_PREAMBLE)
 
         address = (start<<1) | 1
@@ -298,7 +381,26 @@ class Device(pylibftdi.device.Device):
 
     @property
     def VFA(self):
+        if self.window_count in (6, 9, 12):
+            return self._registers(protocol.VFAWide_Registers)
         return self._registers(protocol.VFA_Registers)
+
+    @property
+    def HXV2(self):
+        return self._registers(protocol.HXV2_Registers)
+
+    @property
+    def window_count(self):
+        """Number of multiviewer windows, or 0 for converters."""
+        serial_3 = self.serial[:3]
+        for count, prefixes in ((4, (b'MQC', b'MQD', b'MDA', b'MDB', b'OBA')),
+                                (6, (b'VFA', b'VFB')),
+                                (9, (b'OAA',)),
+                                (12, (b'VLA', b'VLB')),
+                                (16, (b'VPA', b'VPB', b'MPA', b'MPB'))):
+            if serial_3 in prefixes:
+                return count
+        return 0
 
     @property
     def KPA(self):
@@ -315,6 +417,8 @@ class Device(pylibftdi.device.Device):
             raise NotImplementedError('DHA not supported')
         elif self.device_type & DeviceType.DUC:
             raise NotImplementedError('DUC not supported')
+        elif self.device_type == DeviceType.CPA_HX_V2:
+            return self.HXV2
         elif self.device_type & DeviceType.CPA:
             return self.CPA
         elif self.device_type & DeviceType.MQS:

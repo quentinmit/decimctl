@@ -34,6 +34,7 @@ limitations under the License.
 from functools import reduce
 from ctypes import BigEndianStructure, c_char, c_ubyte, c_ushort, Array, Union
 import enum
+from struct import pack
 
 def _bit_list_to_bytes(bits):
     """Convert a sequence of truthy values into a byte string, MSB first."""
@@ -83,6 +84,41 @@ def raw_command_to_bytes(data):
                 edge = True
                 command_bits.append(bool(byte & 0x08))
     return command_bits, _bit_list_to_bytes(command_bits)
+
+# Devices with serial prefix KPB or CLF do not use the two wire bus above.
+# They move four bits at a time: data on pins D6, D3, D0 and D4 (MSB first),
+# D1 is the strobe and D2 is low for the length of a transaction.
+NIBBLE_START = b'\x04\x00'
+NIBBLE_END = b'\x00\x04\x04'
+_NIBBLE_PINS = (0x40, 0x08, 0x01, 0x10)
+
+def _bytes_to_nibble_command(data):
+    out = bytearray()
+    for c in data:
+        for nibble in (c >> 4, c & 0xF):
+            pins = sum(pin for i, pin in enumerate(_NIBBLE_PINS)
+                       if nibble & (8 >> i))
+            out.extend((pins, pins | 0x02))
+    return bytes(out)
+
+def nibble_write_command(register, value):
+    address = pack(">I", register & 0x7fffffff)
+    return NIBBLE_START + _bytes_to_nibble_command(address + value) + NIBBLE_END
+
+def nibble_read_command(start):
+    """Frame start and address. The top address bit selects a read."""
+    return NIBBLE_START + _bytes_to_nibble_command(pack(">I", start | 0x80000000))
+
+def nibble_read_clocks(length):
+    """Sent once the data pins are inputs."""
+    return b'\x00\x02' * (2 * length) + NIBBLE_END
+
+def nibble_response_to_bytes(raw, length):
+    """Decode the echo of nibble_read_clocks(length)."""
+    def nibble(pins):
+        return sum(8 >> i for i, pin in enumerate(_NIBBLE_PINS) if pins & pin)
+    return bytes(nibble(raw[4*i+1]) << 4 | nibble(raw[4*i+3])
+                 for i in range(length))
 
 MAGIC = b'GW'
 
@@ -241,6 +277,184 @@ class InputStandard(IntEnum):
     HD_SDI = 2
     THREEG_SDI = 3
 
+class Palette(IntEnum):
+    """Overlay colour as stored: 0 is none, 8-31 are eight colours at three
+    transparency levels."""
+    NONE = 0
+    BLACK_TRANSPARENT_50 = 8
+    BLUE_TRANSPARENT_50 = 9
+    GREEN_TRANSPARENT_50 = 10
+    CYAN_TRANSPARENT_50 = 11
+    RED_TRANSPARENT_50 = 12
+    MAGENTA_TRANSPARENT_50 = 13
+    YELLOW_TRANSPARENT_50 = 14
+    WHITE_TRANSPARENT_50 = 15
+    BLACK_TRANSPARENT_25 = 16
+    BLUE_TRANSPARENT_25 = 17
+    GREEN_TRANSPARENT_25 = 18
+    CYAN_TRANSPARENT_25 = 19
+    RED_TRANSPARENT_25 = 20
+    MAGENTA_TRANSPARENT_25 = 21
+    YELLOW_TRANSPARENT_25 = 22
+    WHITE_TRANSPARENT_25 = 23
+    BLACK_TRANSPARENT_0 = 24
+    BLUE_TRANSPARENT_0 = 25
+    GREEN_TRANSPARENT_0 = 26
+    CYAN_TRANSPARENT_0 = 27
+    RED_TRANSPARENT_0 = 28
+    MAGENTA_TRANSPARENT_0 = 29
+    YELLOW_TRANSPARENT_0 = 30
+    WHITE_TRANSPARENT_0 = 31
+
+class Colour(IntEnum):
+    BLACK = 0
+    BLUE = 1
+    GREEN = 2
+    CYAN = 3
+    RED = 4
+    MAGENTA = 5
+    YELLOW = 6
+    WHITE = 7
+
+class OverlayTarget(IntEnum):
+    SDI_IN = 0
+    HDMI_IN = 1
+    DUC = 2
+    NONE = 3
+
+class TestAudio(IntEnum):
+    OFF = 0
+    TONE_1KHZ = 1
+    TONE_1KHZ_500HZ_BROKEN = 2
+    LEFT_TONE_RIGHT_BROKEN = 3
+
+class MeterTransparency(IntEnum):
+    PERCENT_50 = 1
+    PERCENT_25 = 2
+    PERCENT_0 = 3
+
+class MeterCombination(IntEnum):
+    BAR_ONLY = 1
+    FLOAT_ONLY = 2
+    BAR_AND_FLOAT = 3
+
+class MeterScale(IntEnum):
+    AES_EBU = 0
+    VU = 1
+    EXTENDED_VU = 2
+    BBC_PPM_IEC_2A = 3
+    EBU_PPM_IEC_2B = 4
+    DIN_PPM_IEC_1A = 5
+    NORDIC_IEC_1B = 6
+
+class MeterBallistics(IntEnum):
+    VU = 0
+    IEC1 = 1
+    IEC2 = 2
+
+class MeterReference(IntEnum):
+    MINUS_20_DBFS = 0
+    MINUS_18_DBFS = 1
+    MINUS_15_DBFS = 2
+
+# Text overlays, 0x40-0x4f.
+_OVERLAY_FIELDS = [
+    ("OSINFormatEnable", c_ubyte), # & 0x3
+    ("OSFormatForeground", c_ubyte), # & 0x1f
+    ("OSFormatBackground", c_ubyte), # & 0x1f
+    ("NoSignalForeground", c_ubyte), # & 0x7
+    ("NoSignalBackground", c_ubyte), # & 0x7
+    ("UMDEnable", c_ubyte), # & 0x1
+    ("UMDForeground", c_ubyte), # & 0x1f
+    ("UMDBackground", c_ubyte), # & 0x1f
+    ("unknown48", c_ubyte * 8),
+]
+
+# Safe action (SA), safe title (ST) and centre cross (CC), 0x50-0x5f.
+# Positions are 0-200.
+_GRATICULE_FIELDS = [
+    ("unknown50", c_ubyte, 2),
+    ("SA_Colour", c_ubyte, 5),
+    ("SA_Enable", c_ubyte, 1),
+    ("SA_XStart", c_ubyte),
+    ("SA_YStart", c_ubyte),
+    ("SA_XEnd", c_ubyte),
+    ("SA_YEnd", c_ubyte),
+    ("unknown55", c_ubyte, 2),
+    ("ST_Colour", c_ubyte, 5),
+    ("ST_Enable", c_ubyte, 1),
+    ("ST_XStart", c_ubyte),
+    ("ST_YStart", c_ubyte),
+    ("ST_XEnd", c_ubyte),
+    ("ST_YEnd", c_ubyte),
+    ("unknown5a", c_ubyte, 2),
+    ("CC_Colour", c_ubyte, 5),
+    ("CC_Enable", c_ubyte, 1),
+    ("unknown5b", c_ubyte, 3),
+    ("SA_Outside_Colour", c_ubyte, 5),
+    ("unknown5c", c_ubyte * 4),
+]
+
+# Audio meters, 0x60-0x6f.
+_METER_FIELDS = [
+    ("unknown60", c_ubyte, 4),
+    ("AM4_EN", c_ubyte, 1),
+    ("AM3_EN", c_ubyte, 1),
+    ("AM2_EN", c_ubyte, 1),
+    ("AM1_EN", c_ubyte, 1),
+    ("Scale_EN", c_ubyte, 1),
+    ("AM_Transparency", c_ubyte, 2), # & 0x60
+    ("AM_Combination", c_ubyte, 2), # & 0x18
+    ("AM_Style", c_ubyte, 3), # & 0x7
+    ("unknown62", c_ubyte, 1),
+    ("AM_FloatBallistics", c_ubyte, 2),
+    ("AM_BarBallistics", c_ubyte, 2),
+    ("AM_BarScale", c_ubyte, 3),
+    ("AM_Margin", c_ubyte), # 0-50
+    ("unknown64", c_ubyte, 2),
+    ("AM_RefLevel", c_ubyte, 2),
+    ("AM_BarThickness", c_ubyte, 4), # 0-15, thickness 2-32 in steps of 2
+    ("AM_YellowStart", c_ubyte), # 0-200
+    ("AM_GreenStart", c_ubyte), # 0-200
+    ("unknown67", c_ubyte * 9),
+]
+
+# Test pattern and test audio, 0x80-0x83.
+_TPG_FIELDS = [
+    ("unknown80", c_ubyte, 7),
+    ("TPG_EN", c_ubyte, 1), # & 0x1
+    ("TPG_Pattern", c_ubyte), # & 0x3f
+    ("SO_Test_Audio", c_ubyte), # & 0x3
+    ("HO_Test_Audio", c_ubyte), # & 0x3
+]
+
+# 16 character UMD at 0xc0.
+_UMD_TEXT_FIELDS = [
+    ("unknown84", c_ubyte * 0x3c),
+    ("UMD_Text", c_char * 0x10),
+]
+
+_SETTINGS_MAP = {
+    "OSFormatForeground": Palette,
+    "OSFormatBackground": Palette,
+    "NoSignalForeground": Colour,
+    "NoSignalBackground": Colour,
+    "UMDForeground": Palette,
+    "UMDBackground": Palette,
+    "SA_Colour": Palette,
+    "ST_Colour": Palette,
+    "CC_Colour": Palette,
+    "SA_Outside_Colour": Palette,
+    "AM_Transparency": MeterTransparency,
+    "AM_Combination": MeterCombination,
+    "AM_BarScale": MeterScale,
+    "AM_BarBallistics": MeterBallistics,
+    "AM_FloatBallistics": MeterBallistics,
+    "AM_RefLevel": MeterReference,
+    "SO_Test_Audio": TestAudio,
+    "HO_Test_Audio": TestAudio,
+}
+
 def CPA_CalcFormatString(locked, standard, fractional, format, threeg_b):
     #flag1 = ((two << 1)) & 0x6 | ((one >> 7) & 0x1)
     #threegB = ((one >> 6) & 0x1)
@@ -368,40 +582,19 @@ class CPA_Registers(Registers):
         ("SDI_Pair8", c_ubyte, 4),
         ("SDI_Pair7", c_ubyte, 4),
         ("unknown3e", c_ubyte * 2),
-        # 0x40
-        ("OSINFormatEnable", c_ubyte), # & 0x3
-        ("OSFormatForeground", c_ubyte), # & 0x1f
-        ("OSFormatBackground", c_ubyte), # & 0x1f
-        ("NoSignalForeground", c_ubyte), # & 0x7
-        ("NoSignalBackground", c_ubyte), # & 0x7
-        ("UMDEnable", c_ubyte), # & 0x1
-        ("UMDForeground", c_ubyte), # & 0x1f
-        ("UMDBackground", c_ubyte), # & 0x1f
-        ("unknown48", c_ubyte * 8),
-        # 0x50
-        ("unknown50", c_ubyte * 16),
-        # 0x60
-        ("unknown60", c_ubyte, 4),
-        ("AM4_EN", c_ubyte, 1),
-        ("AM3_EN", c_ubyte, 1),
-        ("AM2_EN", c_ubyte, 1),
-        ("AM1_EN", c_ubyte, 1),
-        ("Scale_EN", c_ubyte, 1),
-        ("AM_Transparency", c_ubyte, 2), # & 0x60
-        ("AM_Combination", c_ubyte, 2), # & 0x18
-        ("AM_Style", c_ubyte, 3), # & 0x7
-        ("unknown62", c_ubyte * 14),
-        # 0x70
-        ("unknown70", c_ubyte * 16),
-        # 0x80
-        ("unknown80", c_ubyte, 7),
-        ("TPG_EN", c_ubyte, 1), # & 0x1
-        ("TPG_Pattern", c_ubyte), # & 0x3f
-        ("SO_Test_Audio", c_ubyte), # & 0x3
-        ("HO_Test_Audio", c_ubyte), # & 0x3
-    ]
+    ] + (
+        _OVERLAY_FIELDS
+        # Graticules, the meter settings from 0x62 and UMD_Text are not used by
+        # the original MD-HX (CLA/CLB/CLC) or the MD-LX.
+        + _GRATICULE_FIELDS
+        + _METER_FIELDS
+        + [("unknown70", c_ubyte * 16)]
+        + _TPG_FIELDS
+        + _UMD_TEXT_FIELDS
+    )
 
     _map = {
+        **_SETTINGS_MAP,
         "Input1Standard": InputStandard,
         "Input2Standard": InputStandard,
         "DUCFormat": DUCFormat,
@@ -467,18 +660,58 @@ class UMDs_Justify(IntEnum):
     LEFT = 1
     RIGHT = 2
 
-class VFA_Registers(Registers):
-    """Register layout of VFA devices (DMON-QUAD, etc.)."""
+def _window_bits(name):
+    """Two bytes of one bit per window: window 1 is bit 0 of the first byte."""
+    return [(name % w, c_ubyte, 1)
+            for w in list(range(8, 0, -1)) + list(range(16, 8, -1))]
 
-    _pack_ = 1
-    _layout_ = 'ms'
-    _fields_ = [
+def _meter_pairs_narrow():
+    """MD-QUAD 3, DMON-4S, DMON-QUAD, DMON-16S, MC-DMON-QUAD: two windows per
+    byte at 0x70-0x77, 0-2 audio pairs per side."""
+    fields = []
+    for w in range(1, 17, 2):
+        fields += [("AM_W%d_Right" % (w+1), c_ubyte, 2),
+                   ("AM_W%d_Left" % (w+1), c_ubyte, 2),
+                   ("AM_W%d_Right" % w, c_ubyte, 2),
+                   ("AM_W%d_Left" % w, c_ubyte, 2)]
+    return fields + [("unknown78", c_ubyte * 4)]
+
+def _meter_pairs_wide():
+    """DMON-6S, DMON-12S, MC-DMON-9S: one window per byte at 0x70-0x7b, 0-4
+    audio pairs per side."""
+    fields = []
+    for w in range(1, 13):
+        fields += [("AM_W%d_Right" % w, c_ubyte, 4),
+                   ("AM_W%d_Left" % w, c_ubyte, 4)]
+    return fields
+
+def _vfa_fields(meter_pairs):
+    return [
         # 0x00
         ("magic", c_char * 2),
         ("version_major", c_ushort, 16),
         ("version_minor", c_ushort, 16),
-        ("unknown06", c_ubyte * 10),
-        # 0x10
+        ("unknown06", c_ubyte * 4),
+        # Flips: MD-QUAD 3, DMON-4S, DMON-QUAD, MC-DMON-QUAD
+        ("unknown0a", c_ubyte, 4),
+        ("FlipH_W4", c_ubyte, 1),
+        ("FlipH_W3", c_ubyte, 1),
+        ("FlipH_W2", c_ubyte, 1),
+        ("FlipH_W1", c_ubyte, 1),
+        ("unknown0b", c_ubyte),
+        ("unknown0c", c_ubyte, 4),
+        ("FlipV_W4", c_ubyte, 1),
+        ("FlipV_W3", c_ubyte, 1),
+        ("FlipV_W2", c_ubyte, 1),
+        ("FlipV_W1", c_ubyte, 1),
+        ("unknown0d", c_ubyte),
+        # Test pattern: MD-QUAD 3
+        ("unknown0e", c_ubyte, 1),
+        ("TPG_Pattern", c_ubyte, 6),
+        ("TPG_EN", c_ubyte, 1),
+        ("unknown0f", c_ubyte, 6),
+        ("TPG_Test_Audio", c_ubyte, 2),
+        # 0x10: two status bytes per window, see input_status()
         ("unknown10", c_ubyte * 16),
         # 0x20
         # HO1-4 are used by MDA
@@ -581,18 +814,36 @@ class VFA_Registers(Registers):
         ("UMDs_W11_Enable", c_ubyte, 1),
         ("UMDs_W10_Enable", c_ubyte, 1),
         ("UMDs_W9_Enable", c_ubyte, 1),
-        ("unknown65", c_ubyte * 10),
+        # Graticules: DMON-6S, DMON-12S, DMON-16S, MC-DMON-9S
+        ("SA_Outside_Colour", c_ubyte), # & 0x1f
+        ("SA_Colour", c_ubyte), # & 0x1f
+        ("ST_Colour", c_ubyte), # & 0x1f
+        ("CC_Colour", c_ubyte), # & 0x1f
+    ] + (
+        _window_bits("SA_W%d_Enable")
+        + _window_bits("ST_W%d_Enable")
+        + _window_bits("CC_W%d_Enable")
+    ) + [
         ("TallyTransparency", c_ubyte), # & 0x3
-        # 0x70
-        ("unknown70", c_ubyte * 16),
-        ("unknown80", c_ubyte * 16),
-        ("unknown90", c_ubyte * 16),
-        ("unknowna0", c_ubyte * 16),
-        ("unknownb0", c_ubyte * 16),
-        ("unknownc0", c_ubyte * 16),
-        ("unknownd0", c_ubyte * 16),
-        ("unknowne0", c_ubyte * 16),
-        ("unknownf0", c_ubyte * 16),
+        # 0x70: audio meters, not on DMON-16SL
+    ] + meter_pairs + [
+        ("AM_BarScale", c_ubyte, 3),
+        ("AM_Transparency", c_ubyte, 2),
+        ("AM_Combination", c_ubyte, 2),
+        ("AM_Scale_EN", c_ubyte, 1),
+        ("unknown7d", c_ubyte, 2),
+        ("AM_RefLevel", c_ubyte, 2),
+        ("AM_FloatBallistics", c_ubyte, 2),
+        ("AM_BarBallistics", c_ubyte, 2),
+        ("AM_YellowStart", c_ubyte), # 0-200
+        ("AM_GreenStart", c_ubyte), # 0-200
+        # 0x80: per window graticule positions, 0-200
+    ] + [
+        ("W%d_%s" % (w, edge), c_ubyte)
+        for w in range(1, 17)
+        for edge in ("SA_XStart", "SA_YStart", "SA_XEnd", "SA_YEnd",
+                     "ST_XStart", "ST_YStart", "ST_XEnd", "ST_YEnd")
+    ] + [
         # 0x100
         ("UMD_W1", c_char * 0x10),
         ("UMD_W2", c_char * 0x10),
@@ -612,6 +863,13 @@ class VFA_Registers(Registers):
         ("UMD_W16", c_char * 0x10),
     ]
 
+class VFA_Registers(Registers):
+    """Register layout of VFA devices (DMON-QUAD, etc.)."""
+
+    _pack_ = 1
+    _layout_ = 'ms'
+    _fields_ = _vfa_fields(_meter_pairs_narrow())
+
     _map = {
         "MVReference": MVReference,
         "MVAudioSource": MVAudioSource,
@@ -624,7 +882,34 @@ class VFA_Registers(Registers):
         "HO4_Source": VFA_HO_Source,
         "LCDOffTime": Time,
         "ReturnToStatusTime": Time,
+        "TPG_Test_Audio": TestAudio,
+        "SA_Outside_Colour": Palette,
+        "SA_Colour": Palette,
+        "ST_Colour": Palette,
+        "CC_Colour": Palette,
+        "AM_Transparency": MeterTransparency,
+        "AM_Combination": MeterCombination,
+        "AM_BarScale": MeterScale,
+        "AM_BarBallistics": MeterBallistics,
+        "AM_FloatBallistics": MeterBallistics,
+        "AM_RefLevel": MeterReference,
     }
+
+    def input_status(self, window):
+        """Decoded signal format of one window, counting from 1."""
+        low, high = bytes(self)[0x10 + 2*(window-1):0x12 + 2*(window-1)]
+        return CPA_CalcFormatString(
+            (high >> 2) & 1, high & 3, low >> 7, low & 0x3f, (low >> 6) & 1)
+
+class VFAWide_Registers(Registers):
+    """VFA layout with one meter byte per window (DMON-6S, DMON-12S,
+    MC-DMON-9S)."""
+
+    _pack_ = 1
+    _layout_ = 'ms'
+    _fields_ = _vfa_fields(_meter_pairs_wide())
+    _map = VFA_Registers._map
+    input_status = VFA_Registers.input_status
 
 class Genlock(IntEnum):
     NO = 0
@@ -1173,43 +1458,15 @@ def KPA_CalcFormatString(locked, standard, fractional, threeg_b, format):
     return out
 
 
-class KPA_Registers(Registers):
-    """Register layout of KPA devices (12G-CROSS, etc.)."""
-
-    _pack_ = 1
-    _layout_ = 'ms'
-    _fields_ = [
+_KPA_HEAD_FIELDS = [
         # 0x00
         ("magic", c_char * 2),
         ("version_major", c_ushort, 16),
         ("version_minor", c_ushort, 16),
         ("unknown06", c_ubyte * 10),
-        # 0x10
-        ("Input1FormatLow", c_ubyte),
-        ("unknown11", c_ubyte, 1),
-        ("Input1Locked", c_ubyte, 1),
-        ("Input1Standard", c_ubyte, 3),
-        ("Input1HDFractional", c_ubyte, 1),
-        ("Input13GB", c_ubyte, 1),
-        ("Input1FormatHigh", c_ubyte, 1),
-        ("Input2FormatLow", c_ubyte),
-        ("unknown13", c_ubyte, 1),
-        ("Input2Locked", c_ubyte, 1),
-        ("Input2Standard", c_ubyte, 3),
-        ("Input2HDFractional", c_ubyte, 1),
-        ("Input23GB", c_ubyte, 1),
-        ("Input2FormatHigh", c_ubyte, 1),
-        ("unknown14", c_ubyte, 4),
-        ("Input2ColorSpace", c_ubyte, 2),
-        ("Input2ColorPacking", c_ubyte, 2),
-        ("Input3FormatLow", c_ubyte),
-        ("unknown16", c_ubyte, 1),
-        ("Input3Locked", c_ubyte, 1),
-        ("Input3Standard", c_ubyte, 3),
-        ("Input3HDFractional", c_ubyte, 1),
-        ("Input33GB", c_ubyte, 1),
-        ("Input3FormatHigh", c_ubyte, 1),
-        ("unknown15", c_ubyte * 9),
+]
+
+_KPA_SETTING_FIELDS = [
         # 0x20
         ("unknown20b", c_ubyte, 1), # unknown sample 2
         ("SI_CS_UD_Always", c_ubyte, 1),
@@ -1254,7 +1511,8 @@ class KPA_Registers(Registers):
         ("Genlock", c_ubyte, 2), # & 0x3
         ("DUC_Ref", c_ubyte, 2), # & 0x3
         ("DUC_Source", c_ubyte, 1), # & 0x1
-        ("unknown34", c_ubyte), # & 0x3
+        ("unknown34", c_ubyte, 6),
+        ("Overlay", c_ubyte, 2), # MD-HX V2 only
         ("LCDOffTime", c_ubyte), # 5s, 15s, 30s, 1m, 5m, 10m, 30m, NEVER
         ("ReturnToStatusTime", c_ubyte), # & 0x7
         ("unknown37", c_ubyte), # & 0x3
@@ -1271,7 +1529,63 @@ class KPA_Registers(Registers):
         ("SDI_Pair8", c_ubyte, 4),
         ("SDI_Pair7", c_ubyte, 4),
         ("unknown3e", c_ubyte * 2),
-    ]
+    ] + (
+        # 0x40. On the 12G-CROSS only NoSignalBackground, the TPG and test
+        # audio settings and the *_CS_* colour space settings are used from
+        # here on; the rest is for the MD-HX V2.
+        _OVERLAY_FIELDS
+        + _GRATICULE_FIELDS
+        + _METER_FIELDS
+        + [
+            # 0x70: output colour spaces, 12G-CROSS
+            ("unknown70", c_ubyte, 6),
+            ("SO_CS_UD", c_ubyte, 1),
+            ("SO_CS_3G", c_ubyte, 1),
+            ("unknown71", c_ubyte, 6),
+            ("HO_CS_UD", c_ubyte, 1),
+            ("HO_CS_3G", c_ubyte, 1),
+            ("unknown72", c_ubyte, 6),
+            ("TPG_CS_UD", c_ubyte, 1),
+            ("TPG_CS_3G", c_ubyte, 1),
+            ("unknown73", c_ubyte * 13),
+        ]
+        + _TPG_FIELDS
+        + _UMD_TEXT_FIELDS
+    )
+
+class KPA_Registers(Registers):
+    """Register layout of KPA devices (12G-CROSS, etc.)."""
+
+    _pack_ = 1
+    _layout_ = 'ms'
+    _fields_ = _KPA_HEAD_FIELDS + [
+        # 0x10
+        ("Input1FormatLow", c_ubyte),
+        ("unknown11", c_ubyte, 1),
+        ("Input1Locked", c_ubyte, 1),
+        ("Input1Standard", c_ubyte, 3),
+        ("Input1HDFractional", c_ubyte, 1),
+        ("Input13GB", c_ubyte, 1),
+        ("Input1FormatHigh", c_ubyte, 1),
+        ("Input2FormatLow", c_ubyte),
+        ("unknown13", c_ubyte, 1),
+        ("Input2Locked", c_ubyte, 1),
+        ("Input2Standard", c_ubyte, 3),
+        ("Input2HDFractional", c_ubyte, 1),
+        ("Input23GB", c_ubyte, 1),
+        ("Input2FormatHigh", c_ubyte, 1),
+        ("unknown14", c_ubyte, 4),
+        ("Input2ColorSpace", c_ubyte, 2),
+        ("Input2ColorPacking", c_ubyte, 2),
+        ("Input3FormatLow", c_ubyte),
+        ("unknown16", c_ubyte, 1),
+        ("Input3Locked", c_ubyte, 1),
+        ("Input3Standard", c_ubyte, 3),
+        ("Input3HDFractional", c_ubyte, 1),
+        ("Input33GB", c_ubyte, 1),
+        ("Input3FormatHigh", c_ubyte, 1),
+        ("unknown15", c_ubyte * 9),
+    ] + _KPA_SETTING_FIELDS
 
     _map = {
         "Input1Standard": KPAInputStandard, # unknown
@@ -1283,6 +1597,14 @@ class KPA_Registers(Registers):
         "HI_CS_VESA": VESAColorSpace,
         "HI_CS_UD": ColorSpace,
         "HI_CS_3G": ColorSpace,
+        "SO_CS_UD": ColorSpace,
+        "SO_CS_3G": ColorSpace,
+        "HO_CS_UD": ColorSpace,
+        "HO_CS_3G": ColorSpace,
+        "TPG_CS_UD": ColorSpace,
+        "TPG_CS_3G": ColorSpace,
+        "Overlay": OverlayTarget,
+        **_SETTINGS_MAP,
         "Aspect_SD_Input": SDAspect,
         "Aspect_SD_Output": SDAspect,
         "Aspect_Image_Output": OutputImageAspect,
@@ -1334,3 +1656,83 @@ class KPA_Registers(Registers):
     @property
     def Input3Status(self):
         return KPA_CalcFormatString(self.Input3Locked, self.Input3Standard, self.Input3HDFractional, self.Input33GB, self.Input3FormatLow | ((self.Input3FormatHigh & 1) << 8))
+
+class HXV2InputStandard(IntEnum):
+    SD_SDI = 0
+    ED_SDI = 2
+    VESA = 3
+    HD_SDI = 4
+    HD_SDI_FRACTIONAL = 5
+    THREEG_SDI = 6
+    THREEG_SDI_FRACTIONAL = 7
+
+_HXV2_TO_KPA_STANDARD = {
+    HXV2InputStandard.SD_SDI: (KPAInputStandard.SD_SDI, 0),
+    HXV2InputStandard.ED_SDI: (KPAInputStandard.ED_SDI, 0),
+    HXV2InputStandard.VESA: (KPAInputStandard.VESA, 0),
+    HXV2InputStandard.HD_SDI: (KPAInputStandard.HD_SDI, 0),
+    HXV2InputStandard.HD_SDI_FRACTIONAL: (KPAInputStandard.HD_SDI, 1),
+    HXV2InputStandard.THREEG_SDI: (KPAInputStandard.THREEG_SDI, 0),
+    HXV2InputStandard.THREEG_SDI_FRACTIONAL: (KPAInputStandard.THREEG_SDI, 1),
+}
+
+# The MD-HX V2 VESA table is the 12G-CROSS one with these entries left out.
+_HXV2_VESA_SKIPPED = [
+    (102, 103), (126, 126), (135, 135), (141, 141), (147, 147), (166, 167),
+    (172, 172), (178, 178), (184, 185), (189, 197), (202, 203), (205, 207),
+    (212, 213), (217, 218), (222, 225), (227, 232), (236, 243), (246, 249),
+    (251, 251), (254, 263), (266, 266), (268, 293),
+]
+_HXV2_VESA_CODES = [
+    code for code in range(294)
+    if not any(first <= code <= last for first, last in _HXV2_VESA_SKIPPED)
+]
+
+def HXV2_CalcFormatString(format, status):
+    """Decode an MD-HX V2 input from its two status bytes."""
+    if not status & 0x10:
+        return "Unlocked"
+    standard = (status >> 1) & 0x7
+    if standard not in _HXV2_TO_KPA_STANDARD:
+        return "Unknown"
+    standard, fractional = _HXV2_TO_KPA_STANDARD[standard]
+    if standard == KPAInputStandard.VESA:
+        if format >= len(_HXV2_VESA_CODES):
+            return "Unknown"
+        format = _HXV2_VESA_CODES[format]
+    return KPA_CalcFormatString(1, standard, fractional, status & 0x1, format)
+
+class HXV2_Registers(Registers):
+    """Register layout of the MD-HX with firmware 2.x (CLD, CLE, CLF). The
+    settings are laid out as on the 12G-CROSS; the input status is not."""
+
+    _pack_ = 1
+    _layout_ = 'ms'
+    _fields_ = _KPA_HEAD_FIELDS + [
+        # 0x10
+        ("Input1Format", c_ubyte),
+        ("unknown11", c_ubyte, 3),
+        ("Input1Locked", c_ubyte, 1),
+        ("Input1Standard", c_ubyte, 3),
+        ("Input13GB", c_ubyte, 1),
+        ("Input2Format", c_ubyte),
+        ("unknown13", c_ubyte, 3),
+        ("Input2Locked", c_ubyte, 1),
+        ("Input2Standard", c_ubyte, 3),
+        ("Input23GB", c_ubyte, 1),
+        ("unknown14", c_ubyte * 12),
+    ] + _KPA_SETTING_FIELDS
+
+    _map = {
+        **KPA_Registers._map,
+        "Input1Standard": HXV2InputStandard,
+        "Input2Standard": HXV2InputStandard,
+    }
+
+    @property
+    def Input1Status(self):
+        return HXV2_CalcFormatString(*bytes(self)[0x10:0x12])
+
+    @property
+    def Input2Status(self):
+        return HXV2_CalcFormatString(*bytes(self)[0x12:0x14])
