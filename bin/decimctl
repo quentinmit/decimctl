@@ -30,12 +30,17 @@ def status(args):
     print("Device type: %s" % (d.device_type))
     reg = d.registers
     print("Firmware version: %d.%d" % (reg.version_major, reg.version_minor))
+    expected = decimctl.expected_firmware(d.serial)
+    if expected and expected != (reg.version_major, reg.version_minor):
+        print("Warning: the register layout is for firmware %d.%d; settings may not match" % expected)
     if hasattr(reg, "Input1Status"):
         print("Input 1 status: %s" % reg.Input1Status)
     if hasattr(reg, "Input2Status"):
         print("Input 2 status: %s" % reg.Input2Status)
     if hasattr(reg, "Input3Status"):
         print("Input 3 status: %s" % reg.Input3Status)
+    for window in range(1, d.window_count + 1):
+        print("Window %d input status: %s" % (window, reg.input_status(window)))
     print(reg)
 
 def set_register(args):
