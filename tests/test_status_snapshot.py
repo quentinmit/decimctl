@@ -8,6 +8,9 @@ class StatusSnapshotTests(unittest.TestCase):
         class Registers:
             version_major = 2
             version_minor = 0
+
+            def __bytes__(self):
+                return b"GW" + bytes((0, self.version_major, 0, self.version_minor))
             Input1Status = "Unlocked"
             Input2Status = "3G-A 1920x1080p60"
             OutputFormat = "HD 1920x1080i59.94"
@@ -38,6 +41,9 @@ class StatusSnapshotTests(unittest.TestCase):
         class Registers:
             version_major = 1
             version_minor = 1
+
+            def __bytes__(self):
+                return b"GW" + bytes((0, self.version_major, 0, self.version_minor))
             Input1Status = "Unlocked"
             Input2Status = "3G-A 1920x1080p60"
             OutputMode = "Auto Select"

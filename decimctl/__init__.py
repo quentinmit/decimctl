@@ -151,7 +151,7 @@ def status_snapshot(device, registers=None):
         "model": device.desc.decode('ascii', errors='replace'),
         "serial": device.serial.decode('ascii', errors='replace'),
         "device_type": str(device.device_type),
-        "firmware_version": "%d.%d" % (reg.version_major, reg.version_minor),
+        "firmware_version": "%d.%d" % (bytes(reg)[3], bytes(reg)[5]),
         "inputs": {},
     }
     for number in (1, 2, 3):
