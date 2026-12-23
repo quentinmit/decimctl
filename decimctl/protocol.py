@@ -1101,11 +1101,22 @@ class InputImageAspect(IntEnum):
     ASPECT_72_35 = 27
 
 class OutputImageAspect(IntEnum):
+    """Legacy output-image aspect values retained for API compatibility."""
     FIT = 0
     FILL_CENTER = 1
     FILL_RIGHT_BOTTOM_CUT = 2
     FILL_LEFT_TOP_CUT = 3
     STRETCH = 4
+
+
+class KPAOutputImageAspect(IntEnum):
+    """12G-CROSS output-image aspect choices in firmware 1.4 menu order."""
+    AN_OR_LB_OR_PB = 0
+    AN_OR_CC = 1
+    AN_OR_LC_OR_TC = 2
+    AN_OR_RC_OR_BC = 3
+    ASPECT_16_9 = 4
+    STRETCH = 5
 
 class ColorSpace(IntEnum):
     REC_709 = 0
@@ -1582,38 +1593,49 @@ class KPA_Registers(Registers):
         ("HI_CS_VESA", c_ubyte, 2),
         ("HI_CS_UD", c_ubyte, 1),
         ("HI_CS_3G", c_ubyte, 1),
-        ("DUCFormat", c_ubyte), # 0x22 & 0x1f
-        ("Aspect_SD_Input", c_ubyte), # & 0x1f
-        ("Aspect_SD_Output", c_ubyte), # & 0x1f
+        ("unknown_DUCFormat", c_ubyte, 2),
+        ("DUCFormat", c_ubyte, 6), # 0x22 & 0x1f
+        ("unknown_Aspect_SD_Input", c_ubyte, 6),
+        ("Aspect_SD_Input", c_ubyte, 2), # & 0x1f
+        ("unknown_Aspect_SD_Output", c_ubyte, 6),
+        ("Aspect_SD_Output", c_ubyte, 2), # & 0x1f
         ("Aspect_Image_Output", c_ubyte, 3),
         ("Aspect_Image_Input", c_ubyte, 5),
         ("unknown26", c_ubyte),
-        ("unknown27", c_ushort, 5),
-        ("DUC_MOT_DET_LEVEL", c_ushort, 11), # & 0x3FF
+        # The big-endian motion field spans 0x27..0x28.
+        ("unknownDUC_MOT", c_ushort, 6),
+        ("DUC_MOT_DET_LEVEL", c_ushort, 10), # & 0x3FF
         ("unknown29", c_ubyte),
         ("unknownDUC_HF", c_ubyte, 5),
         ("DUC_HF", c_ubyte, 3), # & 0x7
-        ("Loop_Enable", c_ubyte), # 0x2b
-        ("OUT_3G_B", c_ubyte), # & 0x1
+        ("unknown_Loop_Enable", c_ubyte, 7),
+        ("Loop_Enable", c_ubyte, 1), # 0x2b
+        ("unknown_OUT_3G_B", c_ubyte, 7),
+        ("OUT_3G_B", c_ubyte, 1), # & 0x1
         ("unknown2d", c_ubyte, 6),
         ("DUC_V_FLIP_EN", c_ubyte, 1), # & 0x2
         ("DUC_H_FLIP_EN", c_ubyte, 1), # & 0x1
         ("unknown2e", c_ubyte),
-        ("AutoSave", c_ubyte),
+        ("unknown_AutoSave", c_ubyte, 7),
+        ("AutoSave", c_ubyte, 1),
         # 0x30
-        ("unknown30", c_ubyte, 2),
+        ("unknown30", c_ubyte, 3),
         ("HO_YCbCr_Full", c_ubyte, 1),
         ("HO_RGB_Full", c_ubyte, 1),
-        ("HO_Type", c_ubyte, 4), # & 0x7 # unknown
-        ("SO_Source", c_ubyte), # & 0x3
-        ("HO_Source", c_ubyte), # & 0x3
+        ("HO_Type", c_ubyte, 3), # & 0x7 # unknown
+        ("unknown_SO_Source", c_ubyte, 6),
+        ("SO_Source", c_ubyte, 2), # & 0x3
+        ("unknown_HO_Source", c_ubyte, 6),
+        ("HO_Source", c_ubyte, 2), # & 0x3
         ("unknownDUC", c_ubyte, 3),
         ("Genlock", c_ubyte, 2), # & 0x3
         ("DUC_Ref", c_ubyte, 2), # & 0x3
         ("DUC_Source", c_ubyte, 1), # & 0x1
         ("unknown34", c_ubyte), # & 0x3
-        ("LCDOffTime", c_ubyte), # 5s, 15s, 30s, 1m, 5m, 10m, 30m, NEVER
-        ("ReturnToStatusTime", c_ubyte), # & 0x7
+        ("unknown_LCDOffTime", c_ubyte, 5),
+        ("LCDOffTime", c_ubyte, 3), # 5s, 15s, 30s, 1m, 5m, 10m, 30m, NEVER
+        ("unknown_ReturnToStatusTime", c_ubyte, 5),
+        ("ReturnToStatusTime", c_ubyte, 3), # & 0x7
         ("unknown37", c_ubyte), # & 0x3
         ("HDMI_Pair2", c_ubyte, 4),
         ("HDMI_Pair1", c_ubyte, 4),
@@ -1642,7 +1664,7 @@ class KPA_Registers(Registers):
         "HI_CS_3G": ColorSpace,
         "Aspect_SD_Input": SDAspect,
         "Aspect_SD_Output": SDAspect,
-        "Aspect_Image_Output": OutputImageAspect,
+        "Aspect_Image_Output": KPAOutputImageAspect,
         "Aspect_Image_Input": InputImageAspect,
         "HO_Type": HO_Type, # unknown
         "SO_Source": SO_Source, # works

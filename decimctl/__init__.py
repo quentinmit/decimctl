@@ -1382,6 +1382,219 @@ class Device(pylibftdi.device.Device):
             raise RuntimeError('MD-LX output mode did not retain the requested value')
         return protocol.CPA_LX_Registers._output_modes[actual]
 
+    def _set_whitelisted_register(self, register_type, field, value, enums, ranges,
+                                   boolean_fields=(), text_fields=None):
+        """Write one explicitly mapped control and verify the register readback."""
+        if field not in enums and field not in ranges and field not in boolean_fields and field not in (text_fields or {}):
+            raise ValueError('unsupported register control %s' % field)
+        registers = self._registers(register_type)
+        if bytes(registers.magic) != b'GW':
+            raise ValueError('unexpected register signature')
+
+        if field in enums:
+            enum_type = enums[field]
+            if type(value) is not int or value not in {item.value for item in enum_type}:
+                raise ValueError('invalid %s value for %s' % (field, register_type.__name__))
+            expected = value
+        elif field in ranges:
+            low, high = ranges[field]
+            if type(value) is not int or not low <= value <= high:
+                raise ValueError('%s must be an integer from %s to %s' % (field, low, high))
+            expected = value
+        elif field in boolean_fields:
+            if type(value) is not int or value not in (0, 1):
+                raise ValueError('%s must be 0 or 1' % field)
+            expected = value
+        else:
+            limit = text_fields[field]
+            if not isinstance(value, str):
+                raise ValueError('%s must be text' % field)
+            try:
+                encoded = value.encode('ascii')
+            except UnicodeEncodeError as exc:
+                raise ValueError('%s must use ASCII characters' % field) from exc
+            if len(encoded) > limit or b'\x00' in encoded:
+                raise ValueError('%s must be at most %s ASCII characters' % (field, limit))
+            expected = encoded
+            value = encoded
+
+        setattr(registers, field, value)
+        actual_registers = self._registers(register_type)
+        actual = getattr(actual_registers, field)
+        if field in enums:
+            actual = int(actual)
+        elif field in (text_fields or {}):
+            actual = bytes(actual).rstrip(b'\x00')
+        if actual != expected:
+            raise RuntimeError('%s did not retain the requested value' % field)
+        return actual
+
+    def set_12g_cross_control(self, field, value):
+        """Set a known 12G-CROSS register control; reject unknown/unsafe fields."""
+        if self.device_type != DeviceType.KPA:
+            raise ValueError('12G-CROSS controls require a 12G-CROSS')
+        enums = {
+            'SO_Source': protocol.SO_Source, 'HO_Source': protocol.HO_Source,
+            'DUC_Source': protocol.DUC_Source, 'DUC_Ref': protocol.DUC_Ref,
+            'DUCFormat': protocol.KPADUCFormat, 'Genlock': protocol.Genlock,
+            'HO_Type': protocol.HO_Type, 'DUC_HF': protocol.KPADUC_HF,
+            'Aspect_SD_Input': protocol.SDAspect, 'Aspect_SD_Output': protocol.SDAspect,
+            'Aspect_Image_Input': protocol.InputImageAspect,
+            'Aspect_Image_Output': protocol.KPAOutputImageAspect,
+            'SI_CS_UD': protocol.ColorSpace, 'SI_CS_3G': protocol.ColorSpace,
+            'HI_CS_VESA': protocol.VESAColorSpace, 'HI_CS_UD': protocol.ColorSpace,
+            'HI_CS_3G': protocol.ColorSpace,
+            **{f'{out}_Pair{pair}': protocol.KPAAudioPair
+               for out, count in (('HDMI', 4), ('SDI', 8)) for pair in range(1, count + 1)},
+        }
+        ranges = {'DUC_MOT_DET_LEVEL': (0, 1023)}
+        booleans = (
+            'PSFINEnable', 'Loop_Enable', 'OUT_3G_B', 'AutoSave',
+            'DUC_H_FLIP_EN', 'DUC_V_FLIP_EN', 'SI_CS_UD_Always', 'SI_CS_3G_Always',
+            'HI_CS_VESA_Always', 'HI_CS_UD_Always', 'HI_CS_3G_Always',
+            'HO_YCbCr_Full', 'HO_RGB_Full',
+        )
+        enums.update({'LCDOffTime': protocol.Time, 'ReturnToStatusTime': protocol.Time})
+        return self._set_whitelisted_register(protocol.KPA_Registers, field, value,
+                                              enums, ranges, booleans)
+
+    def set_dmon_quad_control(self, field, value):
+        """Set a known DMON-QUAD register control; reject other VFA products."""
+        if self.device_type != DeviceType.VFA_MQD:
+            raise ValueError('DMON-QUAD controls require a DMON-QUAD')
+        quad_enum_values = {
+            'MVReference': {0, 1},  # Window 1, Free-Run
+            'MVAudioSource': {0, 1, 2, 3},  # Window 1 through Window 4
+        }
+        if field in quad_enum_values and (type(value) is not int or value not in quad_enum_values[field]):
+            raise ValueError('invalid %s value for DMON-QUAD' % field)
+        # UCP 3.0.6 on DMON-QUAD firmware 1.0 maps meter
+        # Combination to bits 1-2 at 0x7C: 1=Bar only, 2=Float only,
+        # 3=Bar and Float. Preserve the other bits in this byte.
+        if field == 'AM_Combination':
+            if type(value) is not int or value not in (1, 2, 3):
+                raise ValueError('AM_Combination must be 1, 2, or 3')
+            offset, shift, mask = 0x7C, 1, 0x06
+            current = bytes(self._registers(protocol.VFA_Registers))[offset]
+            updated = (current & ~mask) | (value << shift)
+            self.fpga_write_bytes(offset, bytes((updated,)))
+            actual = (bytes(self._registers(protocol.VFA_Registers))[offset] & mask) >> shift
+            if actual != value:
+                raise RuntimeError('AM_Combination did not retain the requested value')
+            return actual
+        meter_fields = {
+            f'AM_{side}{window}': (0x70 + (window - 1) // 2,
+                                  ((window - 1) % 2) * 4 + (2 if side == 'Right' else 0))
+            for window in range(1, 5) for side in ('Left', 'Right')
+        }
+        if field in meter_fields:
+            if type(value) is not int or value not in (0, 1, 2):
+                raise ValueError('%s must be 0, 1, or 2' % field)
+            offset, shift = meter_fields[field]
+            mask = 3 << shift
+            old = bytes(self._registers(protocol.VFA_Registers))[offset]
+            self.fpga_write_bytes(offset, bytes(((old & ~mask) | (value << shift),)))
+            actual = (bytes(self._registers(protocol.VFA_Registers))[offset] & mask) >> shift
+            if actual != value:
+                raise RuntimeError('%s did not retain the requested value' % field)
+            return actual
+        # UCP 3.0.6 probe on DMON-QUAD firmware 1.0 confirmed that
+        # Yellow Start (-dBFS) is stored in half-dB units at register 0x7E.
+        # Keep the mapping model-gated and preserve this byte's full value.
+        if field == 'AM_YellowStart':
+            if (type(value) not in (int, float) or not 0 <= value <= 100
+                    or value * 2 != int(value * 2)):
+                raise ValueError('AM_YellowStart must be a 0.5 dB step from 0 to 100')
+            encoded = int(value * 2)
+            self.fpga_write_bytes(0x7E, bytes((encoded,)))
+            actual = bytes(self._registers(protocol.VFA_Registers))[0x7E] / 2
+            if actual != value:
+                raise RuntimeError('AM_YellowStart did not retain the requested value')
+            return actual
+        # UCP 3.0.6 exposes Green Start immediately after Yellow Start at 0x7E.
+        # A physical web/Companion round trip set 20.0 -> 19.0, read back 19.0,
+        # and restored 20.0, confirming the DMON mapping and half-dB encoding.
+        if field == 'AM_GreenStart':
+            if (type(value) not in (int, float) or not 0 <= value <= 100
+                    or value * 2 != int(value * 2)):
+                raise ValueError('AM_GreenStart must be a 0.5 dB step from 0 to 100')
+            encoded = int(value * 2)
+            self.fpga_write_bytes(0x7F, bytes((encoded,)))
+            actual = bytes(self._registers(protocol.VFA_Registers))[0x7F] / 2
+            if actual != value:
+                raise RuntimeError('AM_GreenStart did not retain the requested value')
+            return actual
+        # UCP's DMON UMD page has All On / All Off buttons. The four
+        # physically mapped DMON window-enable bits share byte 0x63; W1-W4
+        # occupy its low nibble. Update them together and preserve W5-W8.
+        if field == 'UMDs_All_Enable':
+            if type(value) is not int or value not in (0, 1):
+                raise ValueError('UMDs_All_Enable must be 0 or 1')
+            offset, mask = 0x63, 0x0F
+            old_value = bytes(self._registers(protocol.VFA_Registers))[offset]
+            new_value = (old_value | mask) if value else (old_value & ~mask)
+            self.fpga_write_bytes(offset, bytes((new_value,)))
+            actual_mask = bytes(self._registers(protocol.VFA_Registers))[offset] & mask
+            actual = int(actual_mask == mask)
+            if actual != value:
+                raise RuntimeError('UMDs_All_Enable did not retain the requested group state')
+            return actual
+        flip_group_fields = {
+            'MV_HFlip_All_Enable': 0x0A,
+            'MV_VFlip_All_Enable': 0x0C,
+        }
+        if field in flip_group_fields:
+            if type(value) is not int or value not in (0, 1):
+                raise ValueError('%s must be 0 or 1' % field)
+            offset, mask = flip_group_fields[field], 0x0F
+            old_value = bytes(self._registers(protocol.VFA_Registers))[offset]
+            new_value = (old_value | mask) if value else (old_value & ~mask)
+            self.fpga_write_bytes(offset, bytes((new_value,)))
+            actual_mask = bytes(self._registers(protocol.VFA_Registers))[offset] & mask
+            actual = int(actual_mask == mask)
+            if actual != value:
+                raise RuntimeError('%s did not retain the requested group state' % field)
+            return actual
+        flip_fields = {
+            **{f'MV_HFlip{window}': (0x0A, 1 << (window - 1)) for window in range(1, 5)},
+            **{f'MV_VFlip{window}': (0x0C, 1 << (window - 1)) for window in range(1, 5)},
+        }
+        if field in flip_fields:
+            if type(value) is not int or value not in (0, 1):
+                raise ValueError('%s must be 0 or 1' % field)
+            offset, mask = flip_fields[field]
+            registers = self._registers(protocol.VFA_Registers)
+            old_value = bytes(registers)[offset]
+            new_value = old_value | mask if value else old_value & ~mask
+            self.fpga_write_bytes(offset, bytes((new_value,)))
+            actual = bytes(self._registers(protocol.VFA_Registers))[offset] & mask
+            actual = int(bool(actual))
+            if actual != value:
+                raise RuntimeError('%s did not retain the requested value' % field)
+            return actual
+        enums = {
+            'MVReference': protocol.MVReference, 'MVAudioSource': protocol.MVAudioSource,
+            'OSAudioSourceIDEnable': protocol.OSEnable, 'OSINFormatEnable': protocol.OSEnable,
+            'UMDs_Justify': protocol.UMDs_Justify, 'LCDOffTime': protocol.Time,
+            'ReturnToStatusTime': protocol.Time,
+            'HO_Type': protocol.HO_Type,
+        }
+        ranges = {
+            'OutputSelect': (0, 4), 'MVFormat': (0, 25), 'NumWindows': (0, 3),
+            'MVLayout': (0, 31), 'Background': (0, 7), 'BorderColour': (0, 7),
+            'GPIConfig': (0, 1), 'ApplyTallyTo': (0, 1), 'DemoCycleType': (0, 3),
+            'DemoCycleTime': (0, 255), 'UMDForeground': (0, 24), 'UMDBackground': (0, 24),
+            'OSFormatForeground': (0, 24), 'OSFormatBackground': (0, 24),
+            'TallyTransparency': (0, 2),
+            **{f'UMDs_W{n}_TSL_Address': (0, 127) for n in range(1, 5)},
+        }
+        booleans = ('OutputMultiViewer', 'FSScaled', 'OUT_3G_B', 'AutoSave',
+                    'UMDs_W1_Enable', 'UMDs_W2_Enable', 'UMDs_W3_Enable', 'UMDs_W4_Enable')
+        ranges.update({f'VS{n}': (0, 3) for n in range(1, 5)})
+        text = {f'UMD_W{n}': 16 for n in range(1, 5)}
+        return self._set_whitelisted_register(protocol.VFA_Registers, field, value,
+                                              enums, ranges, booleans, text)
+
     @property
     def VFA(self):
         return self._registers(protocol.VFA_Registers)
