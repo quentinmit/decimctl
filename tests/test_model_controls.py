@@ -305,6 +305,45 @@ class ModelControlTests(unittest.TestCase):
                     device.set_dmon_quad_control(field, value)
         self.assertEqual(device.writes, [])
 
+    def test_dmon_special_writes_reject_invalid_register_signature(self):
+        device = FakeDevice(DeviceType.VFA_MQD, VFA_Registers)
+        device.raw[:2] = b'XX'
+        for field, value in (
+            ('AM_Combination', 1), ('AM_Left1', 1), ('AM_YellowStart', 20.0),
+            ('AM_GreenStart', 20.0), ('UMDs_All_Enable', 0),
+            ('MV_HFlip_All_Enable', 0), ('MV_VFlip_All_Enable', 0),
+            ('MV_HFlip1', 1), ('MV_VFlip3', 1),
+        ):
+            with self.subTest(field=field):
+                with self.assertRaisesRegex(ValueError, 'signature'):
+                    device.set_dmon_quad_control(field, value)
+        self.assertEqual(device.writes, [])
+
+    def test_dmon_group_disable_rejects_partial_readback(self):
+        class PartialDevice(FakeDevice):
+            def fpga_write_bytes(self, offset, value):
+                super().fpga_write_bytes(offset, value)
+                self.raw[offset] |= 1  # Simulate first affected bit failing to clear.
+
+        for field, offset in (('UMDs_All_Enable', 0x63),
+                              ('MV_HFlip_All_Enable', 0x0A),
+                              ('MV_VFlip_All_Enable', 0x0C)):
+            with self.subTest(field=field):
+                device = PartialDevice(DeviceType.VFA_MQD, VFA_Registers)
+                device.raw[offset] = 0x0F
+                with self.assertRaisesRegex(RuntimeError, 'group state'):
+                    device.set_dmon_quad_control(field, 0)
+
+    def test_whitelisted_setter_rejects_invalid_readback_signature(self):
+        class BrokenReadback(FakeDevice):
+            def fpga_write_bytes(self, offset, value):
+                super().fpga_write_bytes(offset, value)
+                self.raw[:2] = b'XX'
+
+        device = BrokenReadback(DeviceType.KPA, KPA_Registers)
+        with self.assertRaisesRegex(RuntimeError, 'signature on readback'):
+            device.set_12g_cross_control('SO_Source', 2)
+
     def test_dmon_controls_do_not_accept_other_vfa_devices(self):
         device = FakeDevice(DeviceType.VFA_VFA, VFA_Registers)
         with self.assertRaisesRegex(ValueError, "require a DMON-QUAD"):

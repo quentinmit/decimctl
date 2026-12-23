@@ -1420,6 +1420,8 @@ class Device(pylibftdi.device.Device):
 
         setattr(registers, field, value)
         actual_registers = self._registers(register_type)
+        if bytes(actual_registers.magic) != b'GW':
+            raise RuntimeError('unexpected register signature on readback')
         actual = getattr(actual_registers, field)
         if field in enums:
             actual = int(actual)
@@ -1462,6 +1464,12 @@ class Device(pylibftdi.device.Device):
         """Set a known DMON-QUAD register control; reject other VFA products."""
         if self.device_type != DeviceType.VFA_MQD:
             raise ValueError('DMON-QUAD controls require a DMON-QUAD')
+        def checked_registers():
+            registers = self._registers(protocol.VFA_Registers)
+            if bytes(registers.magic) != b'GW':
+                raise ValueError('unexpected register signature')
+            return registers
+
         quad_enum_values = {
             'MVReference': {0, 1},  # Window 1, Free-Run
             'MVAudioSource': {0, 1, 2, 3},  # Window 1 through Window 4
@@ -1475,10 +1483,10 @@ class Device(pylibftdi.device.Device):
             if type(value) is not int or value not in (1, 2, 3):
                 raise ValueError('AM_Combination must be 1, 2, or 3')
             offset, shift, mask = 0x7C, 1, 0x06
-            current = bytes(self._registers(protocol.VFA_Registers))[offset]
+            current = bytes(checked_registers())[offset]
             updated = (current & ~mask) | (value << shift)
             self.fpga_write_bytes(offset, bytes((updated,)))
-            actual = (bytes(self._registers(protocol.VFA_Registers))[offset] & mask) >> shift
+            actual = (bytes(checked_registers())[offset] & mask) >> shift
             if actual != value:
                 raise RuntimeError('AM_Combination did not retain the requested value')
             return actual
@@ -1492,9 +1500,9 @@ class Device(pylibftdi.device.Device):
                 raise ValueError('%s must be 0, 1, or 2' % field)
             offset, shift = meter_fields[field]
             mask = 3 << shift
-            old = bytes(self._registers(protocol.VFA_Registers))[offset]
+            old = bytes(checked_registers())[offset]
             self.fpga_write_bytes(offset, bytes(((old & ~mask) | (value << shift),)))
-            actual = (bytes(self._registers(protocol.VFA_Registers))[offset] & mask) >> shift
+            actual = (bytes(checked_registers())[offset] & mask) >> shift
             if actual != value:
                 raise RuntimeError('%s did not retain the requested value' % field)
             return actual
@@ -1506,8 +1514,9 @@ class Device(pylibftdi.device.Device):
                     or value * 2 != int(value * 2)):
                 raise ValueError('AM_YellowStart must be a 0.5 dB step from 0 to 100')
             encoded = int(value * 2)
+            checked_registers()  # Validate before writing a complete byte.
             self.fpga_write_bytes(0x7E, bytes((encoded,)))
-            actual = bytes(self._registers(protocol.VFA_Registers))[0x7E] / 2
+            actual = bytes(checked_registers())[0x7E] / 2
             if actual != value:
                 raise RuntimeError('AM_YellowStart did not retain the requested value')
             return actual
@@ -1519,8 +1528,9 @@ class Device(pylibftdi.device.Device):
                     or value * 2 != int(value * 2)):
                 raise ValueError('AM_GreenStart must be a 0.5 dB step from 0 to 100')
             encoded = int(value * 2)
+            checked_registers()  # Validate before writing a complete byte.
             self.fpga_write_bytes(0x7F, bytes((encoded,)))
-            actual = bytes(self._registers(protocol.VFA_Registers))[0x7F] / 2
+            actual = bytes(checked_registers())[0x7F] / 2
             if actual != value:
                 raise RuntimeError('AM_GreenStart did not retain the requested value')
             return actual
@@ -1531,14 +1541,13 @@ class Device(pylibftdi.device.Device):
             if type(value) is not int or value not in (0, 1):
                 raise ValueError('UMDs_All_Enable must be 0 or 1')
             offset, mask = 0x63, 0x0F
-            old_value = bytes(self._registers(protocol.VFA_Registers))[offset]
+            old_value = bytes(checked_registers())[offset]
             new_value = (old_value | mask) if value else (old_value & ~mask)
             self.fpga_write_bytes(offset, bytes((new_value,)))
-            actual_mask = bytes(self._registers(protocol.VFA_Registers))[offset] & mask
-            actual = int(actual_mask == mask)
-            if actual != value:
+            actual_mask = bytes(checked_registers())[offset] & mask
+            if actual_mask != (mask if value else 0):
                 raise RuntimeError('UMDs_All_Enable did not retain the requested group state')
-            return actual
+            return value
         flip_group_fields = {
             'MV_HFlip_All_Enable': 0x0A,
             'MV_VFlip_All_Enable': 0x0C,
@@ -1547,14 +1556,13 @@ class Device(pylibftdi.device.Device):
             if type(value) is not int or value not in (0, 1):
                 raise ValueError('%s must be 0 or 1' % field)
             offset, mask = flip_group_fields[field], 0x0F
-            old_value = bytes(self._registers(protocol.VFA_Registers))[offset]
+            old_value = bytes(checked_registers())[offset]
             new_value = (old_value | mask) if value else (old_value & ~mask)
             self.fpga_write_bytes(offset, bytes((new_value,)))
-            actual_mask = bytes(self._registers(protocol.VFA_Registers))[offset] & mask
-            actual = int(actual_mask == mask)
-            if actual != value:
+            actual_mask = bytes(checked_registers())[offset] & mask
+            if actual_mask != (mask if value else 0):
                 raise RuntimeError('%s did not retain the requested group state' % field)
-            return actual
+            return value
         flip_fields = {
             **{f'MV_HFlip{window}': (0x0A, 1 << (window - 1)) for window in range(1, 5)},
             **{f'MV_VFlip{window}': (0x0C, 1 << (window - 1)) for window in range(1, 5)},
@@ -1563,11 +1571,11 @@ class Device(pylibftdi.device.Device):
             if type(value) is not int or value not in (0, 1):
                 raise ValueError('%s must be 0 or 1' % field)
             offset, mask = flip_fields[field]
-            registers = self._registers(protocol.VFA_Registers)
+            registers = checked_registers()
             old_value = bytes(registers)[offset]
             new_value = old_value | mask if value else old_value & ~mask
             self.fpga_write_bytes(offset, bytes((new_value,)))
-            actual = bytes(self._registers(protocol.VFA_Registers))[offset] & mask
+            actual = bytes(checked_registers())[offset] & mask
             actual = int(bool(actual))
             if actual != value:
                 raise RuntimeError('%s did not retain the requested value' % field)
