@@ -677,6 +677,7 @@ class CPA_HX_V2_Registers(Registers):
     """
 
     _pack_ = 1
+    _layout_ = 'ms'
     _shared_fields = CPA_Registers._fields_
     _audio_register_index = next(
         i for i, field in enumerate(_shared_fields) if field[0] == "unknown62"
@@ -764,6 +765,7 @@ class CPA_LX_Registers(Registers):
     """CPA registers with the MD-LX output-mode interpretation."""
 
     _pack_ = 1
+    _layout_ = 'ms'
     _fields_ = CPA_Registers._fields_
     _map = {name: enum_type for name, enum_type in CPA_Registers._map.items()
             if name != "ReturnToStatusTime"}
